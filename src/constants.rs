@@ -2023,8 +2023,103 @@ pub(crate) const NATIONAL_PREFIX: &[(&str, &str)] = &[
 /// Further trunk prefixes accepted when *parsing* a national number, beyond
 /// the one in [`NATIONAL_PREFIX`]: Belarus also accepts the `80` and `0` forms,
 /// and Lithuania the `8` it used before moving to `0`.
-pub(crate) const EXTRA_NATIONAL_PREFIXES: &[(&str, &str)] =
-    &[("BY", "80"), ("BY", "0"), ("LT", "8")];
+pub(crate) const EXTRA_NATIONAL_PREFIXES: &[(&str, &[&str])] =
+    &[("BY", &["80", "0"]), ("LT", &["8"])];
+
+/// Brazil's ten- and eleven-digit numbers: a carrier code only counts when a
+/// whole one follows it, or `0 55 3221 1234` would lose its area code.
+const BR_NSN: Lengths = &[10, 11];
+
+/// What may be dialled in front of a national number instead of its trunk
+/// prefix, by ISO code: carrier selection codes (Brazil's `0 21`, Colombia's
+/// `0 3`, Korea's `0 81`, Luxembourg's `15 00 3`), Brazil's `90` collect-call
+/// prefix, Australia's `1831` caller-ID prefix and Britain's `18002` text relay.
+/// `(pattern, lengths the rest must have, or empty for any)`, in the order they
+/// are tried. In a pattern `x` is any digit and `[…]` one of the digits listed.
+///
+/// Derived from `nationalPrefixForParsing` in libphonenumber's metadata. Only
+/// how the input is read depends on these: the rest must still have a length
+/// its plan uses.
+#[rustfmt::skip]
+pub(crate) const DIALLING_PREFIXES: &[(&str, &[(&str, Lengths)])] = &[
+    ("AU", &[("183[12]", &[])]),
+    ("BO", &[("01x", &[])]),
+    ("BR", &[
+        ("01[245]", BR_NSN), ("02[1235]", BR_NSN), ("031", BR_NSN), ("04[13]", BR_NSN),
+        ("0[56]5", BR_NSN), ("099", BR_NSN), ("901[245]", BR_NSN), ("902[1235]", BR_NSN),
+        ("9031", BR_NSN), ("904[13]", BR_NSN), ("90[56]5", BR_NSN), ("9099", BR_NSN),
+        ("90", &[]),
+    ]),
+    ("CN", &[("1[12]xxx", &[]), ("179xx", &[])]),
+    ("CO", &[("0[3579]", &[]), ("04[14]4", &[]), ("0456", &[])]),
+    ("CR", &[
+        ("190[012468]", &[]), ("191[09]", &[]), ("1920", &[]), ("1966", &[]), ("1977", &[]),
+        ("1999", &[]),
+    ]),
+    ("FO", &[("1001", &[]), ("10[12]0", &[]), ("1088", &[])]),
+    ("GB", &[("180020", &[])]),
+    ("GG", &[("180020", &[])]),
+    ("IM", &[("180020", &[])]),
+    ("JE", &[("180020", &[])]),
+    ("JP", &[("0037680", &[]), ("003768", &[])]),
+    ("KR", &[("08[1234678]", &[]), ("085xx", &[])]),
+    ("LI", &[("1001", &[])]),
+    ("LU", &[
+        ("150[06]x", &[]), ("151[12]x", &[]), ("15[35]5x", &[]), ("154[04]x", &[]),
+        ("156[26]x", &[]), ("1577x", &[]), ("1588x", &[]), ("1599x", &[]),
+    ]),
+];
+
+/// Local numbers that may be dialled without their area code, by ISO code:
+/// `(pattern the whole local number matches, area code it implies)`, with
+/// patterns as in [`DIALLING_PREFIXES`]. `9162 1234` on the Cocos Islands is
+/// `+61 8 9162 1234`. Calling code 1 is handled by the NANP code.
+///
+/// Derived from `nationalPrefixForParsing` and `nationalPrefixTransformRule`
+/// in libphonenumber's metadata.
+pub(crate) const LOCAL_NUMBERS: &[(&str, &str, &str)] = &[
+    ("CC", "[59]xxxxxxx", "8"),
+    ("CX", "[59]xxxxxxx", "8"),
+    ("GG", "[256789]xxxxx", "1481"),
+    ("IM", "[25678]xxxxx", "1624"),
+    ("JE", "[01245678]xxxxx", "1534"),
+    ("MG", "[2456789]xxxxxx", "20"),
+    ("NF", "[01258]xxxx", "3"),
+    ("SM", "[89]xxxxx", "0549"),
+];
+
+/// Argentine area codes whose mobiles are written nationally with `15` after
+/// the area code, which is read internationally as `9` before it:
+/// `011 15 2345 6789` is `+54 9 11 2345 6789`. Sorted, for binary search; no
+/// code starts with `0`, so a code's value also fixes its length.
+///
+/// Derived from Argentina's `nationalPrefixForParsing` in libphonenumber's
+/// metadata.
+#[rustfmt::skip]
+pub(crate) const AR_MOBILE_AREA_CODES: &[u16] = &[
+    11, 220, 221, 223, 230, 236, 237, 249, 260, 261, 263, 264, 266, 280,
+    291, 294, 297, 298, 299, 336, 341, 342, 343, 345, 348, 351, 353, 358,
+    362, 364, 370, 376, 379, 380, 381, 383, 385, 387, 388, 2202, 2221, 2223,
+    2224, 2225, 2226, 2227, 2229, 2241, 2242, 2243, 2244, 2245, 2246, 2252, 2254, 2255,
+    2257, 2261, 2262, 2264, 2265, 2266, 2267, 2268, 2271, 2272, 2273, 2274, 2281, 2283,
+    2284, 2285, 2286, 2291, 2292, 2296, 2297, 2302, 2314, 2316, 2317, 2320, 2323, 2324,
+    2325, 2326, 2331, 2333, 2334, 2335, 2336, 2337, 2338, 2342, 2343, 2344, 2345, 2346,
+    2352, 2353, 2354, 2355, 2356, 2357, 2358, 2392, 2393, 2394, 2395, 2396, 2473, 2474,
+    2475, 2477, 2478, 2622, 2624, 2625, 2626, 2646, 2647, 2648, 2651, 2655, 2656, 2657,
+    2658, 2901, 2902, 2903, 2920, 2921, 2922, 2923, 2924, 2925, 2926, 2927, 2928, 2929,
+    2931, 2932, 2933, 2934, 2935, 2936, 2940, 2942, 2945, 2946, 2948, 2952, 2953, 2954,
+    2962, 2963, 2964, 2966, 2972, 2982, 2983, 3327, 3329, 3382, 3385, 3387, 3388, 3400,
+    3401, 3402, 3404, 3405, 3406, 3407, 3408, 3409, 3435, 3436, 3437, 3438, 3442, 3444,
+    3445, 3446, 3447, 3454, 3455, 3456, 3458, 3460, 3462, 3463, 3464, 3465, 3466, 3467,
+    3468, 3469, 3471, 3472, 3476, 3482, 3483, 3487, 3489, 3491, 3492, 3493, 3496, 3497,
+    3498, 3521, 3522, 3524, 3525, 3532, 3533, 3537, 3541, 3542, 3543, 3544, 3546, 3547,
+    3548, 3549, 3562, 3563, 3564, 3571, 3572, 3573, 3574, 3575, 3576, 3582, 3583, 3584,
+    3585, 3711, 3715, 3716, 3718, 3721, 3725, 3731, 3734, 3735, 3741, 3743, 3751, 3754,
+    3755, 3756, 3757, 3758, 3772, 3773, 3774, 3775, 3777, 3781, 3782, 3786, 3821, 3825,
+    3826, 3827, 3832, 3835, 3837, 3838, 3841, 3843, 3844, 3845, 3846, 3854, 3855, 3856,
+    3857, 3858, 3861, 3862, 3863, 3865, 3867, 3868, 3869, 3873, 3876, 3877, 3878, 3885,
+    3886, 3887, 3888, 3891, 3892, 3894,
+];
 
 /// `(national number prefix, what is written in front of such numbers)`.
 pub(crate) type FormatExceptions = &'static [(&'static str, &'static str)];

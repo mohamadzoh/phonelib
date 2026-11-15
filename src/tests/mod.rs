@@ -934,6 +934,30 @@ mod country_resolution {
 mod country_table {
     use super::*;
 
+    /// The lookup table finds what a scan of the country list finds, in any
+    /// case, and nothing else.
+    #[test]
+    fn country_lookup_agrees_with_a_scan_of_the_table() {
+        for country in COUNTRIES {
+            let scanned = COUNTRIES
+                .iter()
+                .position(|c| c.code == country.code)
+                .unwrap();
+            let lower = country.code.to_ascii_lowercase();
+            let mixed: String = lower
+                .chars()
+                .take(1)
+                .chain(country.code.chars().skip(1))
+                .collect();
+            for code in [country.code, lower.as_str(), mixed.as_str()] {
+                assert_eq!(crate::country_index(code), Some(scanned), "{code}");
+            }
+        }
+        for code in ["", "U", "USA", "U1", "00", "0001", "ÜS", "ZZ", "us "] {
+            assert_eq!(crate::country_index(code), None, "{code:?}");
+        }
+    }
+
     #[test]
     fn table_is_structurally_sound() {
         assert!(
@@ -4985,6 +5009,54 @@ mod real_world_numbers {
                 .unwrap_or_else(|| panic!("{input:?} with hint {hint}"));
             assert_eq!(parsed.e164(), expected, "{input:?} with hint {hint}");
             assert_eq!(parsed.country().code, country, "{input:?} with hint {hint}");
+        }
+    }
+
+    /// A number its trunk prefix does not explain is read as libphonenumber
+    /// reads it: behind a carrier code or other dialling prefix, as an
+    /// Argentine mobile written with `15`, or as a local number missing its
+    /// area code.
+    #[test]
+    fn national_numbers_parse_behind_carrier_codes_and_without_area_codes() {
+        for (input, hint, expected) in [
+            ("011 15 2345 6789", "AR", "+5491123456789"),
+            ("11 15 2345 6789", "AR", "+5491123456789"),
+            ("0351 15 123 4567", "AR", "+5493511234567"),
+            ("02221 15 12 3456", "AR", "+5492221123456"),
+            ("0 21 11 2345 6789", "BR", "+551123456789"),
+            ("0 15 11 92345 6789", "BR", "+5511923456789"),
+            ("90 21 11 2345 6789", "BR", "+551123456789"),
+            // A carrier code only counts with a whole number behind it.
+            ("0 55 3221 1234", "BR", "+555532211234"),
+            ("17951 138 1234 5678", "CN", "+8613812345678"),
+            ("081 00798 1234 5678", "KR", "+820079812345678"),
+            ("1831 2 9876 5432", "AU", "+61298765432"),
+            ("18002 020 7946 0958", "GB", "+442079460958"),
+            ("0037680 3 1234 5678", "JP", "+81312345678"),
+            ("1001 234 5678", "LI", "+4232345678"),
+            ("712345", "GG", "+441481712345"),
+            ("891234", "SM", "+3780549891234"),
+            ("2212345", "MG", "+261202212345"),
+        ] {
+            let parsed = PhoneNumber::parse_with_country(input, hint)
+                .unwrap_or_else(|| panic!("{input:?} with hint {hint}"));
+            assert_eq!(parsed.e164(), expected, "{input:?} with hint {hint}");
+        }
+
+        // Only when the plain reading fails: a national rendering keeps
+        // reading as itself, even where a carrier code could start it, and a
+        // trunk prefix is never read behind a dialling prefix.
+        for (input, hint, expected) in [
+            ("0822 2899 7210", "KR", Some("+8282228997210")),
+            ("8 0282 1695", "BY", Some("+3752821695")),
+            ("0037680 037021525", "JP", None),
+        ] {
+            let parsed = PhoneNumber::parse_with_country(input, hint);
+            assert_eq!(
+                parsed.as_ref().map(PhoneNumber::e164),
+                expected,
+                "{input:?}"
+            );
         }
     }
 

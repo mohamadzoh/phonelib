@@ -5,6 +5,58 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-11-15
+
+National-format parsing now covers what libphonenumber reads in front of a
+national number besides its trunk prefix. Measured over 44,499 national-format
+inputs derived from libphonenumber's parsing rules (release v9.0.40), the
+share of valid ones parsed to the same number as libphonenumber rises from 43%
+to 85%. No input that parsed before parses differently.
+
+### Added
+
+- **`parse_with_country` reads carrier codes, Argentina's mobile `15` and
+  local numbers.** `parse_with_country("011 15 2345 6789", "AR")` is
+  `+5491123456789`: Argentine mobiles are written nationally with `15` after
+  the area code and internationally with `9` before it.
+  `parse_with_country("0 21 11 2345 6789", "BR")` is `+551123456789`, dialled
+  through carrier 21. The carrier selection codes of Brazil, Bolivia, China,
+  Colombia, Costa Rica, the Faroes, Korea, Liechtenstein and Luxembourg are
+  read the same way, as are Brazil's `90` collect-call prefix, Australia's
+  `1831`/`1832` caller-ID prefixes, the UK's `18002` text relay and Japan's
+  `003768`. A local number dialled without its area code gets it back in
+  Guernsey, Jersey, the Isle of Man, Madagascar, Norfolk Island, San Marino
+  and the Cocos and Christmas Islands (`712345` with a `GG` hint is
+  `+441481712345`). The text extractor inherits all of this through its hint.
+- These readings come into play only when the digits do not read as a number
+  behind the trunk prefix or as written. Validation is structural, so where
+  that plain reading is also a number of the right length (`15003 202043` in
+  Luxembourg is an 11-digit number as written) it is kept. That way whatever
+  `PhoneFormat::National` writes still parses back to itself.
+
+### Fixed
+
+- **Text extraction no longer truncates a full-length number written with an
+  access code.** E.164's 15-digit limit was applied to the access code too, so
+  `0062 812 3456 78901` was extracted as the different, valid
+  `0062 812 3456` (`+628123456`) and `redact_phone_numbers` left `78901` in
+  the clear; `00878101234567890` was not found at all. A candidate opening with
+  `00`, `011` or `0011` may now carry those digits on top of the fifteen. With
+  a country hint, so may the hint's own access codes and dialling prefixes
+  (`810` from Russia, `17951` in China), so `810 62 812 3456 78901` with a
+  Russian hint is read whole.
+
+### Performance
+
+- `parse_with_country` takes about 70% less time. Its readings are made one at
+  a time and stop at the first that parses, instead of all being built into a
+  vector, and the hint's numbering plan is looked up once.
+- A country is found by its ISO code (`country_by_code`, and every hint) with
+  a compile-time table index instead of a case-insensitive scan of all 259
+  entries.
+- Text extraction with a country hint takes about 30% less time. Everything
+  else runs at the same speed as 2.1.0.
+
 ## [2.1.0] - 2026-09-28
 
 A correctness and performance release, measured against Google's

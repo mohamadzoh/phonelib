@@ -148,7 +148,7 @@ and South Georgia (`GS`), which have no numbers of their own: every `+212` and
 
 ```toml
 [dependencies]
-phonelib = "2.1.0"
+phonelib = "2.2.0"
 ```
 
 ### Dependencies
@@ -501,6 +501,29 @@ assert_eq!(national, "020 7946 0958");
 assert_eq!(
     PhoneNumber::parse_with_country(&national, "GB").unwrap().e164(),
     "+442079460958"
+);
+```
+
+A country hint also understands what is dialled in front of a national number
+beyond its trunk prefix, as libphonenumber does: carrier selection codes
+(Brazil's `0 21`, Korea's `0 81`), Argentina's mobile `15`, local numbers
+written without their area code (Guernsey's `712345`), and the hint country's
+own international access codes. These readings are tried only when the digits
+do not read as a number behind the trunk prefix or as written, so whatever
+`National` writes always parses back to itself.
+
+```rust
+use phonelib::PhoneNumber;
+
+// Argentine mobiles are written nationally with `15`, internationally with `9`.
+assert_eq!(
+    PhoneNumber::parse_with_country("011 15 2345 6789", "AR").unwrap().e164(),
+    "+5491123456789"
+);
+// A Brazilian long-distance call through carrier 21.
+assert_eq!(
+    PhoneNumber::parse_with_country("0 21 11 2345 6789", "BR").unwrap().e164(),
+    "+551123456789"
 );
 ```
 
@@ -892,12 +915,14 @@ not allocate at all. `normalize_phone_number` and the formatters allocate the
 string they return, and a `PhoneNumber` holds its E.164 form and the original
 input in a single allocation.
 
-Against 2.0.0 on the same machine, validating a number takes 48-60% less
-time, country extraction 48-56% less, type detection about 32% less,
-`parse_with_country` about 50% less and a rejected parse about 30% less;
-`PhoneNumber::parse` is 7-16% faster, normalization, E.164 and international
-formatting and text extraction 4-15% faster, and national formatting — which
-now writes the prefix each country actually dials — takes the same time.
+Against 2.0.0 on the same machine, 2.1.0 validated a number in 48-60% less
+time, extracted its country in 48-56% less, detected its type in about 32%
+less, ran `parse_with_country` in about 50% less and rejected a parse in about
+30% less; `PhoneNumber::parse` was 7-16% faster, normalization, E.164 and
+international formatting and text extraction 4-15% faster. 2.2.0 cuts
+`parse_with_country` by about 70% more and text extraction with a country hint
+by about 30%, and looks a country up by its code with a table index instead of
+a scan; everything else takes the same time as in 2.1.0.
 
 Run the suite yourself with `cargo bench`; the numbers depend heavily on the
 machine, so none are quoted here. The benchmarks cover validation, normalization,

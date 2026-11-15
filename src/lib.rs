@@ -406,6 +406,19 @@ struct Plan {
     double_zero_led: bool,
     /// Trunk prefix digits, `""` when the plan has none.
     trunk: &'static str,
+    /// Further trunk prefixes a national number may be written behind; see
+    /// [`constants::EXTRA_NATIONAL_PREFIXES`].
+    extra_trunks: &'static [&'static str],
+    /// What may be dialled in front of a national number instead of its
+    /// trunk; see [`constants::DIALLING_PREFIXES`].
+    dialling: &'static [(&'static str, constants::Lengths)],
+    /// The pattern of a local number dialled without its area code, and that
+    /// area code; `("", "")` when the plan has none. See
+    /// [`constants::LOCAL_NUMBERS`].
+    local: (&'static str, &'static str),
+    /// Area codes whose mobiles are written with an infix `15`; see
+    /// [`constants::AR_MOBILE_AREA_CODES`].
+    mobile_areas: &'static [u16],
     /// International access codes beyond `00`, `0011` and `011` that no
     /// national number is dialled like, and those some might be; see
     /// [`constants::INTERNATIONAL_PREFIXES`].
@@ -455,6 +468,114 @@ impl Plan {
     }
 }
 
+/// What follows the front of `digits` that `pattern` matches, if it does. In a
+/// pattern `x` is any digit and `[…]` one of the digits listed.
+fn strip_pattern<'a>(pattern: &str, digits: &'a [u8]) -> Option<&'a [u8]> {
+    let mut pattern = pattern.as_bytes();
+    let mut digits = digits;
+    while let Some((&want, rest)) = pattern.split_first() {
+        let (&digit, after) = digits.split_first()?;
+        pattern = if want == b'[' {
+            let end = rest.iter().position(|&c| c == b']')?;
+            rest[..end].contains(&digit).then_some(&rest[end + 1..])?
+        } else {
+            (want == b'x' || want == digit).then_some(rest)?
+        };
+        digits = after;
+    }
+    Some(digits)
+}
+
+/// How many digits `pattern` matches, read as [`strip_pattern`] reads it;
+/// `0` when it is not a run of digits, `x` and `[…]` classes of digits.
+const fn pattern_len(pattern: &str) -> usize {
+    let bytes = pattern.as_bytes();
+    let (mut i, mut len) = (0, 0);
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'0'..=b'9' if in_class => {}
+            b'0'..=b'9' | b'x' if !in_class => len += 1,
+            b'[' if !in_class && i + 1 < bytes.len() && bytes[i + 1] != b']' => in_class = true,
+            b']' if in_class => {
+                in_class = false;
+                len += 1;
+            }
+            _ => return 0,
+        }
+        i += 1;
+    }
+    if in_class {
+        0
+    } else {
+        len
+    }
+}
+
+/// Most digits [`PhoneNumber::try_parse_with_country`] may read in front of a
+/// number as an access code or dialling prefix: Japan's `0037680`.
+pub(crate) const MAX_DIALLED_PREFIX_LEN: usize = 7;
+
+/// How many digits at the front of `digits` a hint lets the parser read as
+/// one of its access codes or dialling prefixes, the longest that fits.
+pub(crate) fn hint_prefix_len(hint: &Country, digits: &[u8]) -> usize {
+    let Some(index) = country_index(hint.code) else {
+        return 0;
+    };
+    let plan = &PLANS[index];
+    let access = plan
+        .early_access
+        .iter()
+        .chain(plan.late_access)
+        .filter(|code| digits.starts_with(code.as_bytes()))
+        .map(|code| code.len());
+    let dialling = plan
+        .dialling
+        .iter()
+        .filter_map(|&(pattern, _)| strip_pattern(pattern, digits))
+        .map(|rest| digits.len() - rest.len());
+    access.chain(dialling).max().unwrap_or(0)
+}
+
+/// `digits`, a national number, as libphonenumber rewrites it before reading
+/// it: a local number with its area code put back, or an Argentine mobile
+/// written with `15` behind its area code given the `9` it carries instead.
+fn rewrite_national<'a>(plan: &Plan, digits: &[u8], buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
+    let (pattern, area) = plan.local;
+    let is_local =
+        !pattern.is_empty() && strip_pattern(pattern, digits).is_some_and(<[u8]>::is_empty);
+    let parts = if is_local {
+        [area.as_bytes(), digits, b""]
+    } else {
+        let (area, local) = argentine_mobile(plan.mobile_areas, digits)?;
+        [b"9", area, local]
+    };
+    let mut len = 0;
+    for part in parts {
+        buf.get_mut(len..len + part.len())?.copy_from_slice(part);
+        len += part.len();
+    }
+    Some(&buf[..len])
+}
+
+/// The area code and local number of an Argentine mobile written nationally:
+/// `0`, the area code, `15`, then the local number, ten digits with the area
+/// code. Longer area codes are tried first, as libphonenumber's pattern does.
+fn argentine_mobile<'a>(areas: &[u16], digits: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    let national = digits.strip_prefix(b"0").unwrap_or(digits);
+    if areas.is_empty() || national.len() != 12 || national[0] == b'0' {
+        return None;
+    }
+    (2..=4).rev().find_map(|len| {
+        let (area, rest) = national.split_at(len);
+        let code = area
+            .iter()
+            .fold(0, |code, &d| code * 10 + u16::from(d - b'0'));
+        let local = rest.strip_prefix(b"15")?;
+        areas.binary_search(&code).is_ok().then_some((area, local))
+    })
+}
+
 static PLANS: [Plan; COUNTRY_COUNT] = build_plans();
 
 const fn length_mask(lengths: &[u8]) -> u32 {
@@ -468,13 +589,20 @@ const fn length_mask(lengths: &[u8]) -> u32 {
 }
 
 const fn build_plans() -> [Plan; COUNTRY_COUNT] {
-    use constants::{INTERNATIONAL_PREFIXES, NATIONAL_PREFIX, TERRITORY_PREFIXES, ZERO_LED};
+    use constants::{
+        DIALLING_PREFIXES, EXTRA_NATIONAL_PREFIXES, INTERNATIONAL_PREFIXES, LOCAL_NUMBERS,
+        NATIONAL_PREFIX, TERRITORY_PREFIXES, ZERO_LED,
+    };
 
     let empty = Plan {
         lengths: 0,
         zero_led: 0,
         double_zero_led: false,
         trunk: "",
+        extra_trunks: &[],
+        dialling: &[],
+        local: ("", ""),
+        mobile_areas: &[],
         early_access: &[],
         late_access: &[],
         territory: &[],
@@ -510,6 +638,31 @@ const fn build_plans() -> [Plan; COUNTRY_COUNT] {
                     plan.trunk = NATIONAL_PREFIX[j].1;
                 }
                 j += 1;
+            }
+            let mut j = 0;
+            while j < EXTRA_NATIONAL_PREFIXES.len() {
+                if const_str_eq(EXTRA_NATIONAL_PREFIXES[j].0, country.code) {
+                    plan.extra_trunks = EXTRA_NATIONAL_PREFIXES[j].1;
+                }
+                j += 1;
+            }
+            let mut j = 0;
+            while j < DIALLING_PREFIXES.len() {
+                if const_str_eq(DIALLING_PREFIXES[j].0, country.code) {
+                    plan.dialling = DIALLING_PREFIXES[j].1;
+                }
+                j += 1;
+            }
+            let mut j = 0;
+            while j < LOCAL_NUMBERS.len() {
+                let (code, pattern, area) = LOCAL_NUMBERS[j];
+                if const_str_eq(code, country.code) {
+                    plan.local = (pattern, area);
+                }
+                j += 1;
+            }
+            if const_str_eq(country.code, "AR") {
+                plan.mobile_areas = constants::AR_MOBILE_AREA_CODES;
             }
         }
 
@@ -566,8 +719,8 @@ const fn build_plans() -> [Plan; COUNTRY_COUNT] {
 // it.
 const _: () = {
     use constants::{
-        EXTRA_NATIONAL_PREFIXES, INTERNATIONAL_PREFIXES, NATIONAL_FORMAT_PREFIX, NATIONAL_PREFIX,
-        TERRITORY_PREFIXES, ZERO_LED,
+        AR_MOBILE_AREA_CODES, DIALLING_PREFIXES, EXTRA_NATIONAL_PREFIXES, INTERNATIONAL_PREFIXES,
+        LOCAL_NUMBERS, NATIONAL_FORMAT_PREFIX, NATIONAL_PREFIX, TERRITORY_PREFIXES, ZERO_LED,
     };
 
     /// `true` when some entry has `code`, and — if `prefix` is not 0 — that
@@ -633,6 +786,40 @@ const _: () = {
         );
         j += 1;
     }
+    let mut j = 0;
+    while j < DIALLING_PREFIXES.len() {
+        let (code, rules) = DIALLING_PREFIXES[j];
+        assert!(has_entry(code, 0), "unknown code in DIALLING_PREFIXES");
+        let mut r = 0;
+        while r < rules.len() {
+            let len = pattern_len(rules[r].0);
+            assert!(len > 0, "malformed DIALLING_PREFIXES pattern");
+            assert!(
+                len <= MAX_DIALLED_PREFIX_LEN,
+                "a dialling prefix is longer than MAX_DIALLED_PREFIX_LEN"
+            );
+            r += 1;
+        }
+        j += 1;
+    }
+    let mut j = 0;
+    while j < LOCAL_NUMBERS.len() {
+        let (code, pattern, area) = LOCAL_NUMBERS[j];
+        assert!(has_entry(code, 0), "unknown code in LOCAL_NUMBERS");
+        assert!(
+            pattern_len(pattern) > 0 && pattern_len(area) > 0,
+            "malformed LOCAL_NUMBERS row"
+        );
+        j += 1;
+    }
+    let mut j = 1;
+    while j < AR_MOBILE_AREA_CODES.len() {
+        assert!(
+            AR_MOBILE_AREA_CODES[j - 1] < AR_MOBILE_AREA_CODES[j],
+            "AR_MOBILE_AREA_CODES must be sorted"
+        );
+        j += 1;
+    }
     // Looked up by binary search on the calling code.
     let mut j = 1;
     while j < NATIONAL_FORMAT_PREFIX.len() {
@@ -644,10 +831,21 @@ const _: () = {
     }
     let mut j = 0;
     while j < INTERNATIONAL_PREFIXES.len() {
-        assert!(
-            has_entry(INTERNATIONAL_PREFIXES[j].0, 0),
-            "unknown code in INTERNATIONAL_PREFIXES"
-        );
+        let (code, early, late) = INTERNATIONAL_PREFIXES[j];
+        assert!(has_entry(code, 0), "unknown code in INTERNATIONAL_PREFIXES");
+        let mut k = 0;
+        while k < early.len() + late.len() {
+            let access = if k < early.len() {
+                early[k]
+            } else {
+                late[k - early.len()]
+            };
+            assert!(
+                access.len() <= MAX_DIALLED_PREFIX_LEN,
+                "an access code is longer than MAX_DIALLED_PREFIX_LEN"
+            );
+            k += 1;
+        }
         j += 1;
     }
 
@@ -1504,14 +1702,51 @@ pub fn country_by_code(code: &str) -> Option<&'static Country> {
     country_index(code).map(|i| &COUNTRIES[i])
 }
 
-fn country_index(code: &str) -> Option<usize> {
-    COUNTRIES
-        .iter()
-        .position(|c| c.code.eq_ignore_ascii_case(code))
+/// The first entry for each code, by [`code_slot`]; `u16::MAX` where there is
+/// none.
+static BY_CODE: [u16; 26 * 26 + 1] = build_by_code();
+
+/// Where `code` — two ASCII letters in either case, or `"001"` — sits in
+/// [`BY_CODE`].
+const fn code_slot(code: &[u8]) -> Option<usize> {
+    match *code {
+        [a, b] if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() => Some(
+            (a.to_ascii_uppercase() - b'A') as usize * 26
+                + (b.to_ascii_uppercase() - b'A') as usize,
+        ),
+        [b'0', b'0', b'1'] => Some(26 * 26),
+        _ => None,
+    }
 }
 
-/// The first reading that parses, or the error of the first one.
-fn first_ok<T>(readings: Vec<Result<T, ParseError>>) -> Result<T, ParseError> {
+const fn build_by_code() -> [u16; 26 * 26 + 1] {
+    let mut table = [u16::MAX; 26 * 26 + 1];
+    // Backwards, so that the first of several entries for a code wins.
+    let mut i = COUNTRY_COUNT;
+    while i > 0 {
+        i -= 1;
+        let code = COUNTRIES[i].code.as_bytes();
+        let Some(slot) = code_slot(code) else {
+            panic!("a country code is neither two letters nor 001");
+        };
+        assert!(
+            code[0].is_ascii_digit()
+                || code[0].is_ascii_uppercase() && code[1].is_ascii_uppercase(),
+            "a country code is not upper case"
+        );
+        table[slot] = i as u16;
+    }
+    table
+}
+
+fn country_index(code: &str) -> Option<usize> {
+    let index = BY_CODE[code_slot(code.as_bytes())?];
+    (index != u16::MAX).then_some(usize::from(index))
+}
+
+/// The first reading that parses, or the error of the first one. Readings
+/// after the first that parses are never made.
+fn first_ok<T>(readings: impl IntoIterator<Item = Result<T, ParseError>>) -> Result<T, ParseError> {
     let mut first_error = None;
     for reading in readings {
         match reading {
@@ -1575,14 +1810,6 @@ pub enum PhoneFormat {
     /// RFC 3966 `tel:` URI: `tel:+12025550173`, with `;ext=` when the number
     /// carries an extension.
     RFC3966,
-}
-
-/// The trunk prefix digits of `code`'s plan, `""` when it has none.
-fn national_prefix_for(code: &str) -> &'static str {
-    constants::NATIONAL_PREFIX
-        .iter()
-        .find(|(c, _)| *c == code)
-        .map_or("", |(_, p)| *p)
 }
 
 /// What is written in front of the first group of `national`, a national
@@ -2988,6 +3215,12 @@ impl PhoneNumber {
     /// codes dialled from it (`00`, `011` from North America, `010` from Japan,
     /// `810` from Russia).
     ///
+    /// Digits that do not read as a number behind the trunk prefix or as
+    /// written are read the further ways libphonenumber reads them: behind a
+    /// carrier code (`0 21 11 2345 6789` in Brazil), as an Argentine mobile
+    /// written with `15` after its area code (`011 15 2345 6789`), or as a
+    /// local number dialled without its area code (`712345` in Guernsey).
+    ///
     /// # Examples
     /// ```
     /// use phonelib::PhoneNumber;
@@ -3003,6 +3236,11 @@ impl PhoneNumber {
     /// // A number dialled from Japan, through its `010` access code.
     /// let n = PhoneNumber::parse_with_country("010 44 20 7946 0958", "JP").unwrap();
     /// assert_eq!(n.e164(), "+442079460958");
+    ///
+    /// // An Argentine mobile is written nationally with `15`, and
+    /// // internationally with `9`.
+    /// let n = PhoneNumber::parse_with_country("011 15 2345 6789", "AR").unwrap();
+    /// assert_eq!(n.e164(), "+5491123456789");
     ///
     /// // The number's own country code wins over a contradicting hint.
     /// let n = PhoneNumber::parse_with_country("+12025550173", "DE").unwrap();
@@ -3046,7 +3284,8 @@ impl PhoneNumber {
             resolve_digits(global.as_slice(), true)
                 .map(|resolved| finish(global.as_slice(), resolved))
         };
-        let (early, late) = (PLANS[index].early_access, PLANS[index].late_access);
+        let plan = &PLANS[index];
+        let (early, late) = (plan.early_access, plan.late_access);
         let after_access_code = |codes: &mut dyn Iterator<Item = &str>| {
             codes
                 .filter_map(|code| digits.strip_prefix(code.as_bytes()))
@@ -3058,14 +3297,14 @@ impl PhoneNumber {
         // have `00…` numbers of their own (Japanese and Korean freephone, say),
         // which get their national reading first.
         let double_zero = digits.starts_with(b"00");
-        let zero_led_plan = PLANS[index].double_zero_led;
-        let (early_now, early_later): (Vec<&str>, Vec<&str>) = early
-            .iter()
-            .partition(|code| !(zero_led_plan && code.starts_with("00")));
+        let zero_led_plan = plan.double_zero_led;
+        let early_later = |code: &&str| zero_led_plan && code.starts_with("00");
 
         // The plan's own access codes that no national number is dialled like
         // come first: `8 10 44 …` from Russia is never a Russian number.
-        if let Some(parsed) = after_access_code(&mut early_now.into_iter()) {
+        if let Some(parsed) =
+            after_access_code(&mut early.iter().copied().filter(|code| !early_later(code)))
+        {
             return Ok(parsed);
         }
 
@@ -3079,33 +3318,55 @@ impl PhoneNumber {
             // Ten flat digits, written bare, with the long-distance trunk
             // `1`, or — for a territory hint — as a local number needing its
             // area code back. The area code, not the hint, picks the country.
-            let mut readings = vec![as_national(1, digits)];
-            if let Some(rest) = digits.strip_prefix(b"1") {
-                readings.push(as_national(1, rest));
-            }
-            if is_nanp_territory(hint.prefix) {
-                readings.push(as_national(hint.prefix, digits));
-            }
+            let trunk_dialled = digits.strip_prefix(b"1").map(|rest| (1, rest));
+            let local = is_nanp_territory(hint.prefix).then_some((hint.prefix, digits));
+            let readings = std::iter::once((1, digits))
+                .chain(trunk_dialled)
+                .chain(local)
+                .map(|(code, national)| as_national(code, national));
             first_ok(readings)
         } else {
             // With the trunk prefix removed, or as written — the resolver
             // itself reads a leading `0` as a trunk where the plan has one.
             // What is left after a trunk never starts with `0`: a number that
             // does is one of the plan's own `0…` numbers, dialled as written.
-            let trunks = std::iter::once(national_prefix_for(hint.code)).chain(
-                constants::EXTRA_NATIONAL_PREFIXES
-                    .iter()
-                    .filter(|(code, _)| *code == hint.code)
-                    .map(|(_, trunk)| *trunk),
-            );
-            let mut readings: Vec<_> = trunks
+            let trunked = std::iter::once(plan.trunk)
+                .chain(plan.extra_trunks.iter().copied())
                 .filter(|trunk| !trunk.is_empty())
                 .filter_map(|trunk| digits.strip_prefix(trunk.as_bytes()))
-                .filter(|rest| rest.first().is_some_and(|&d| d != b'0'))
-                .map(|rest| as_national(hint.prefix, rest))
-                .collect();
-            readings.push(as_national(hint.prefix, digits));
-            first_ok(readings)
+                .filter(|rest| rest.first().is_some_and(|&d| d != b'0'));
+            let plain = trunked
+                .chain([digits])
+                .map(|national| as_national(hint.prefix, national));
+            // Failing that, the readings libphonenumber also makes: a local
+            // number given its area code back, an Argentine `15` mobile, and a
+            // number behind a carrier code or other dialling prefix — never
+            // behind a trunk prefix as well, so only a plan's own `00…`
+            // numbers start with `0` there. Only then: what
+            // `format(National)` writes must keep reading as itself.
+            first_ok(plain).or_else(|error| {
+                let mut buf = [0u8; 16];
+                // Only the first prefix that fits, as libphonenumber's greedy
+                // pattern: Japan's `0037680` is never `003768` and a `0`.
+                let dialled = plan
+                    .dialling
+                    .iter()
+                    .find_map(|&(pattern, lengths)| {
+                        strip_pattern(pattern, digits).filter(|rest| {
+                            lengths.is_empty()
+                                || lengths.iter().any(|&n| usize::from(n) == rest.len())
+                        })
+                    })
+                    .filter(|rest| {
+                        rest.first() != Some(&b'0')
+                            || plan.double_zero_led && rest.starts_with(b"00")
+                    });
+                rewrite_national(plan, digits, &mut buf)
+                    .into_iter()
+                    .chain(dialled)
+                    .find_map(|national| as_national(hint.prefix, national).ok())
+                    .ok_or(error)
+            })
         };
         let national_error = match national {
             Ok(parsed) => return Ok(parsed),
@@ -3113,9 +3374,8 @@ impl PhoneNumber {
         };
 
         if double_zero && zero_led_plan {
-            if let Some(parsed) =
-                after_access_code(&mut early_later.into_iter().chain(["0011", "00"]))
-            {
+            let codes = early.iter().copied().filter(early_later);
+            if let Some(parsed) = after_access_code(&mut codes.chain(["0011", "00"])) {
                 return Ok(parsed);
             }
         }
@@ -3134,7 +3394,7 @@ impl PhoneNumber {
         // happen to spell would contradict the hint.
         let mut code_digits = String::with_capacity(4);
         push_prefix_digits(&mut code_digits, hint.prefix);
-        let trunk = national_prefix_for(hint.code).as_bytes();
+        let trunk = plan.trunk.as_bytes();
         let behind_trunk = digits.strip_prefix(trunk).filter(|_| !trunk.is_empty());
         for global in [Some(digits), behind_trunk].into_iter().flatten() {
             if global.starts_with(code_digits.as_bytes()) {
